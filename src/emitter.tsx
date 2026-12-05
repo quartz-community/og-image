@@ -4,7 +4,7 @@ import { availableParallelism } from "node:os";
 import type { Readable } from "node:stream";
 import { styleText } from "node:util";
 import satori, { type FontWeight, type SatoriOptions } from "satori";
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 import readingTime from "reading-time";
 import type {
   ChangeEvent,
@@ -114,6 +114,25 @@ export function imageMimeType(path: string): string {
 export function userSocialImage(frontmatter: { socialImage?: unknown } | undefined) {
   const image = frontmatter?.socialImage;
   return typeof image === "string" && image.trim() !== "" ? image : undefined;
+}
+
+/**
+ * The formats `imageFormat` can be: the generated file's extension and its Sharp encoder. A new
+ * format (for example PNG) is a new entry; the meta tags' media type follows from the extension.
+ */
+export const OG_IMAGE_FORMATS = {
+  webp: { ext: ".webp", encode: (image: Sharp) => image.webp({ quality: 40 }) },
+  jpeg: { ext: ".jpg", encode: (image: Sharp) => image.jpeg({ quality: 85 }) },
+} satisfies Record<string, { ext: `.${string}`; encode: (image: Sharp) => Sharp }>;
+
+export type OgImageFormat = keyof typeof OG_IMAGE_FORMATS;
+
+/** The entry for `format`, or WebP when the value is missing or unknown. */
+export function ogImageOutput(format: string | undefined) {
+  if (format && Object.hasOwn(OG_IMAGE_FORMATS, format)) {
+    return OG_IMAGE_FORMATS[format as OgImageFormat];
+  }
+  return OG_IMAGE_FORMATS.webp;
 }
 
 function isAbsoluteURL(url: string): boolean {
@@ -453,6 +472,11 @@ export type SocialImageOptions = {
    * a frontmatter `socialDescription` or `description` show `defaultDescription`. Default `true`.
    */
   useGeneratedDescription?: boolean;
+  /**
+   * Encoded file written for each page. Default `"webp"`. Use `"jpeg"` for crawlers
+   * (such as Facebook) that do not accept WebP in `og:image`.
+   */
+  imageFormat?: OgImageFormat;
   readingTimeText?: (minutes: number) => string;
   imageStructure: (
     options: ImageOptions & {
@@ -684,6 +708,7 @@ const defaultOptions: SocialImageOptions = {
   defaultTitle: "Untitled",
   defaultDescription: "No description provided",
   useGeneratedDescription: true,
+  imageFormat: "webp",
   readingTimeText: (minutes) => `${minutes} min read`,
 };
 
@@ -743,7 +768,9 @@ async function generateSocialImage(
     loadAdditionalAsset,
   });
 
-  return sharp(Buffer.from(svg)).webp({ quality: 40 }).toBuffer();
+  return ogImageOutput(userOpts.imageFormat)
+    .encode(sharp(Buffer.from(svg)))
+    .toBuffer();
 }
 
 // satori runs on the main thread but sharp encodes off it, so a small pool lets the two overlap
@@ -835,7 +862,7 @@ async function processOgImage(
     ctx,
     content: image,
     slug: `${slug}-og-image` as FullSlug,
-    ext: ".webp",
+    ext: ogImageOutput(fullOptions.imageFormat).ext,
   });
 }
 
@@ -940,8 +967,9 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
                 : `https://${baseUrl}/static/${userDefinedOgImagePath}`;
             }
 
+            const generatedExt = ogImageOutput(fullOptions.imageFormat).ext;
             const generatedOgImagePath = isRealFile
-              ? `https://${baseUrl}/${pageData.slug!}-og-image.webp`
+              ? `https://${baseUrl}/${pageData.slug!}-og-image${generatedExt}`
               : undefined;
             const defaultOgImagePath = `https://${baseUrl}/static/og-image.png`;
             const ogImagePath =

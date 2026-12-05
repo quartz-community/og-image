@@ -17,9 +17,15 @@ function metas(node: unknown, out: Array<[string, string]> = []): Array<[string,
   return out;
 }
 
-const head = (pageData: Partial<QuartzPluginData>, baseUrl = "example.com/site") => {
+const head = (
+  pageData: Partial<QuartzPluginData>,
+  baseUrl = "example.com/site",
+  options: Parameters<typeof CustomOgImages>[0] = {},
+) => {
   const ctx = { cfg: { configuration: { baseUrl } } } as unknown as BuildCtx;
-  const resources = CustomOgImages({ width: 1000, height: 500 }).externalResources!(ctx);
+  const resources = CustomOgImages({ width: 1000, height: 500, ...options }).externalResources!(
+    ctx,
+  );
   const additionalHead = (resources as { additionalHead: Array<(p: unknown) => unknown> })
     .additionalHead;
   return metas(additionalHead[0]!(pageData));
@@ -35,6 +41,13 @@ describe("social image meta tags", () => {
       ["twitter:image", "https://example.com/site/notes/a-og-image.webp"],
       ["og:image:type", "image/webp"],
     ]);
+  });
+
+  it("point at the .jpg image, typed image/jpeg, with imageFormat: jpeg", () => {
+    const page = { slug: "notes/a" as never, filePath: "content/notes/a.md" as never };
+    const tags = head(page, "example.com/site", { imageFormat: "jpeg" });
+    expect(tags).toContainEqual(["og:image", "https://example.com/site/notes/a-og-image.jpg"]);
+    expect(tags).toContainEqual(["og:image:type", "image/jpeg"]);
   });
 
   it("point a page without a file (no image generated) at the site's default image", () => {
