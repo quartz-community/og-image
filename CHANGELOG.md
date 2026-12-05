@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+### Minor Changes
+
+- 145a115: Add `imageFormat` plugin option (`webp` default, `jpeg` for crawlers that reject WebP in `og:image`).
+
 ## 1.2.1
 
 ### Patch Changes
