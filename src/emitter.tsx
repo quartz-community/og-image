@@ -25,6 +25,9 @@ import { type ThemeKey } from "@quartz-community/types";
 import { getIconCode } from "@quartz-community/utils/emoji";
 import { type FontSpecification, type Theme, getFontSpecificationName } from "./theme.js";
 import { loadEmoji } from "./emoji.js";
+import { ImagePool } from "./imagePool.js";
+import { ImageCache } from "./imageCache.js";
+import type { ImageWorkerInit } from "./imageWorker.js";
 
 const QUARTZ = "quartz";
 
@@ -71,16 +74,19 @@ const write = async (args: {
   ext: string;
 }): Promise<FilePath> => {
   const pathToPage = joinSegments(args.ctx.argv.output, args.slug + args.ext) as FilePath;
-  const dir = path.dirname(pathToPage);
+  await ensureDir(path.dirname(pathToPage));
+  await fs.writeFile(pathToPage, args.content);
+  return pathToPage;
+};
+
+function ensureDir(dir: string) {
   let ensured = ensuredDirs.get(dir);
   if (!ensured) {
     ensured = fs.mkdir(dir, { recursive: true });
     ensuredDirs.set(dir, ensured);
   }
-  await ensured;
-  await fs.writeFile(pathToPage, args.content);
-  return pathToPage;
-};
+  return ensured;
+}
 
 function getFileExtension(path: string): string | undefined {
   return path.match(/\.([^./?#]+)(?:[?#]|$)/)?.[1];
@@ -121,7 +127,7 @@ export function userSocialImage(frontmatter: { socialImage?: unknown } | undefin
  * format (for example PNG) is a new entry; the meta tags' media type follows from the extension.
  */
 export const OG_IMAGE_FORMATS = {
-  webp: { ext: ".webp", encode: (image: Sharp) => image.webp({ quality: 40 }) },
+  webp: { ext: ".webp", encode: (image: Sharp) => image.webp({ quality: 40, effort: 2 }) },
   jpeg: { ext: ".jpg", encode: (image: Sharp) => image.jpeg({ quality: 85 }) },
 } satisfies Record<string, { ext: `.${string}`; encode: (image: Sharp) => Sharp }>;
 
@@ -478,6 +484,11 @@ export type SocialImageOptions = {
    */
   imageFormat?: OgImageFormat;
   readingTimeText?: (minutes: number) => string;
+  /**
+   * Keep generated images in `quartz/.quartz-cache/og-images/` and reuse them in later builds
+   * when nothing they are drawn from changed. Default `true`.
+   */
+  cacheImages?: boolean;
   imageStructure: (
     options: ImageOptions & {
       userOpts: UserOpts;
@@ -699,7 +710,7 @@ export const defaultImage: SocialImageOptions["imageStructure"] = ({
   );
 };
 
-const defaultOptions: SocialImageOptions = {
+export const defaultOptions: SocialImageOptions = {
   colorScheme: "lightMode",
   width: 1200,
   height: 630,
@@ -710,6 +721,7 @@ const defaultOptions: SocialImageOptions = {
   useGeneratedDescription: true,
   imageFormat: "webp",
   readingTimeText: (minutes) => `${minutes} min read`,
+  cacheImages: true,
 };
 
 /** Satori's `loadAdditionalAsset`: an emoji grapheme's image from Quartz's emoji map. */
@@ -744,33 +756,70 @@ function getIconBase64(): Promise<string | undefined> {
   return iconBase64Promise;
 }
 
-async function generateSocialImage(
-  { cfg, description, fonts, title, fileData }: ImageOptions,
+/** Draws an image from the element the design returned. */
+async function drawImage(
+  element: JSX.Element,
+  fonts: SatoriOptions["fonts"],
   userOpts: SocialImageOptions,
 ): Promise<Buffer> {
-  const { width, height } = userOpts;
-  const iconBase64 = await getIconBase64();
+  const svg = await satori(element as Parameters<typeof satori>[0], {
+    width: userOpts.width,
+    height: userOpts.height,
+    fonts,
+    loadAdditionalAsset,
+  });
+  return ogImageOutput(userOpts.imageFormat)
+    .encode(sharp(Buffer.from(svg)))
+    .toBuffer();
+}
 
-  const imageComponent = userOpts.imageStructure({
+/** Where a build's images are drawn: the cache, and worker threads when there are many. */
+type ImageSources = { cache?: ImageCache; pool?: () => ImagePool | undefined };
+
+async function processOgImage(
+  ctx: BuildCtx,
+  fileData: QuartzPluginData,
+  fonts: SatoriOptions["fonts"],
+  fullOptions: SocialImageOptions,
+  sources: ImageSources = {},
+): Promise<FilePath> {
+  const cfg = ctx.cfg.configuration;
+  const slug = `${fileData.slug!}-og-image` as FullSlug;
+  const ext = ogImageOutput(fullOptions.imageFormat).ext;
+  const titleSuffix = cfg.pageTitleSuffix ?? "";
+  const title = (fileData.frontmatter?.title ?? fullOptions.defaultTitle ?? "") + titleSuffix;
+  const description = resolveDescription(fileData as SocialImageFileData, fullOptions);
+  const element = fullOptions.imageStructure({
     cfg,
-    userOpts,
+    userOpts: fullOptions,
     title,
     description,
     fonts,
     fileData,
-    iconBase64,
+    iconBase64: await getIconBase64(),
   });
 
-  const svg = await satori(imageComponent as Parameters<typeof satori>[0], {
-    width,
-    height,
-    fonts,
-    loadAdditionalAsset,
-  });
+  // an image drawn from the same element in an earlier build is reused
+  const key = sources.cache?.key(element);
+  if (key !== undefined) {
+    const dest = joinSegments(ctx.argv.output, slug + ext) as FilePath;
+    await ensureDir(path.dirname(dest));
+    if (await sources.cache!.copyTo(key, dest)) return dest;
+  }
+  const pool = sources.pool?.();
+  const image = pool
+    ? await pool.render({ title, description, fileData: imageFileData(fileData) })
+    : await drawImage(element, fonts, fullOptions);
+  const out = await write({ ctx, content: image, slug, ext });
+  if (key !== undefined) await sources.cache!.put(key, image);
+  return out;
+}
 
-  return ogImageOutput(userOpts.imageFormat)
-    .encode(sharp(Buffer.from(svg)))
-    .toBuffer();
+const IMAGE_CACHE_DIR = path.join(QUARTZ, ".quartz-cache", "og-images");
+
+function openImageCache(fonts: SatoriOptions["fonts"], opts: SocialImageOptions) {
+  if (opts.cacheImages === false) return Promise.resolve(undefined);
+  return ImageCache.open(IMAGE_CACHE_DIR, fonts, opts, ogImageOutput(opts.imageFormat).ext);
 }
 
 // satori runs on the main thread but sharp encodes off it, so a small pool lets the two overlap
@@ -834,38 +883,6 @@ export function resolveDescription(
   return unescapeHTML(generated?.trim() || opts.defaultDescription || "");
 }
 
-async function processOgImage(
-  ctx: BuildCtx,
-  fileData: QuartzPluginData,
-  fonts: SatoriOptions["fonts"],
-  fullOptions: SocialImageOptions,
-) {
-  const cfg = ctx.cfg.configuration;
-  const slug = fileData.slug!;
-  const titleSuffix = cfg.pageTitleSuffix ?? "";
-  const frontmatter = fileData.frontmatter;
-  const title = (frontmatter?.title ?? fullOptions.defaultTitle ?? "") + titleSuffix;
-  const description = resolveDescription(fileData as SocialImageFileData, fullOptions);
-
-  const image = await generateSocialImage(
-    {
-      title,
-      description,
-      fonts,
-      cfg,
-      fileData,
-    },
-    fullOptions,
-  );
-
-  return write({
-    ctx,
-    content: image,
-    slug: `${slug}-og-image` as FullSlug,
-    ext: ogImageOutput(fullOptions.imageFormat).ext,
-  });
-}
-
 /**
  * The files of the change events (while serving) to make images for: added or changed, and
  * published. `content` is what the filters publish; the events also carry the notes they removed
@@ -883,6 +900,32 @@ export function changedPublishedFiles(
       ? [changeEvent.file.data as QuartzPluginData]
       : [],
   );
+}
+
+/**
+ * The images of a full build go to worker threads when there are enough of them and the design
+ * is the built-in one: a custom `imageStructure` or `readingTimeText` is a function from the
+ * config, which a worker can't be given.
+ */
+export function imageWorkerThreads(opts: SocialImageOptions, images: number): number {
+  if (opts.imageStructure !== defaultImage) return 0;
+  if (opts.readingTimeText !== defaultOptions.readingTimeText) return 0;
+  const threads = Math.min(availableParallelism(), Math.floor(images / 64));
+  return threads > 1 ? threads : 0;
+}
+
+/** The fields of a page the built-in design reads (`getDate` needs `defaultDateType`). */
+function imageFileData(data: QuartzPluginData): SocialImageFileData {
+  const d = data as SocialImageFileData & { defaultDateType?: unknown };
+  return {
+    slug: d.slug,
+    frontmatter: d.frontmatter,
+    description: d.description,
+    text: d.text,
+    filePath: d.filePath,
+    dates: d.dates,
+    ...(d.defaultDateType !== undefined ? { defaultDateType: d.defaultDateType } : {}),
+  } as SocialImageFileData;
 }
 
 export const CustomOgImagesEmitterName = "CustomOgImages";
@@ -921,9 +964,29 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
         .map(([_tree, vfile]) => vfile.data as QuartzPluginData)
         .filter((data) => userSocialImage(data.frontmatter) === undefined);
 
-      yield* mapPool(files, maxConcurrency, (data) =>
-        processOgImage(ctx, data, fonts, fullOptions),
-      );
+      const cache = await openImageCache(fonts, fullOptions);
+      const threads = imageWorkerThreads(fullOptions, files.length);
+      let pool: ImagePool | undefined;
+      const sources: ImageSources = { cache };
+      if (threads > 0) {
+        const { imageStructure: _s, readingTimeText: _r, ...plainOpts } = fullOptions;
+        const init: ImageWorkerInit = {
+          fonts,
+          cfg,
+          userOpts: plainOpts,
+          iconBase64: await getIconBase64(),
+        };
+        // started at the first image not in the cache
+        sources.pool = () => (pool ??= new ImagePool(threads, init));
+      }
+      try {
+        yield* mapPool(files, threads > 0 ? threads * 2 : maxConcurrency, (data) =>
+          processOgImage(ctx, data, fonts, fullOptions, sources),
+        );
+        await cache?.prune();
+      } finally {
+        await pool?.close();
+      }
     },
     async *partialEmit(ctx, content, _resources, changeEvents) {
       const cfg = ctx.cfg.configuration;
@@ -940,8 +1003,9 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
         (data) => userSocialImage(data.frontmatter) === undefined,
       );
 
+      const cache = await openImageCache(fonts, fullOptions);
       yield* mapPool(files, maxConcurrency, (data) =>
-        processOgImage(ctx, data, fonts, fullOptions),
+        processOgImage(ctx, data, fonts, fullOptions, { cache }),
       );
     },
     externalResources: (ctx) => {

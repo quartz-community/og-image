@@ -17,6 +17,7 @@ const EXTERNALS = [
 export default defineConfig({
   entry: {
     index: "src/index.ts",
+    imageWorker: "src/imageWorker.ts",
   },
   format: ["esm"],
   dts: true,
