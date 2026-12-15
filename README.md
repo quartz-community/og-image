@@ -64,12 +64,17 @@ ExternalPlugin.CustomOgImages({
 | `defaultDescription`      | `string`                      | `"No description provided"` | The description to use if a page has no description.                                                                                        |
 | `useGeneratedDescription` | `boolean`                     | `true`                      | Use the generated description (the description plugin's excerpt) when the frontmatter has none. `false` shows `defaultDescription` instead. |
 | `imageFormat`             | `"webp" \| "jpeg"`            | `"webp"`                    | Encoded output format for generated images. Use `"jpeg"` when crawlers reject WebP in `og:image`.                                           |
+| `cacheImages`             | `boolean`                     | `true`                      | Keep generated images in `quartz/.quartz-cache/og-images/` and reuse them in later builds when nothing they are drawn from changed.         |
 | `readingTimeText`         | `(minutes: number) => string` | `` `${minutes} min read` `` | Formats the reading time shown by the built-in design (TS override only).                                                                   |
 | `imageStructure`          | `function`                    | built-in design             | A component that defines the structure of the generated image (TS override only).                                                           |
 
 The description on an image is, in order: the frontmatter's `socialDescription`, its `description`, the generated description (unless `useGeneratedDescription` is `false`), and finally `defaultDescription`.
 
 `excludeRoot` is accepted but currently has no effect.
+
+## Build speed
+
+Images are reused from `quartz/.quartz-cache/og-images/` when the page, design, fonts and options are the same as in an earlier build, so a rebuild only draws the images that changed (on a 3,000-page site: about 1 s instead of 26 s). In CI, cache `quartz/.quartz-cache/` between runs to keep them. With the built-in design, a site with many images draws them in worker threads; a custom `imageStructure` or `readingTimeText` (functions, which can't be passed to a worker) draws them in the main thread.
 
 ## Documentation
 

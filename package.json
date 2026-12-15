@@ -104,7 +104,8 @@
       "defaultTitle": "Untitled",
       "defaultDescription": "No description provided",
       "useGeneratedDescription": true,
-      "imageFormat": "webp"
+      "imageFormat": "webp",
+      "cacheImages": true
     },
     "optionSchema": {
       "colorScheme": {
@@ -138,6 +139,9 @@
           "webp",
           "jpeg"
         ]
+      },
+      "cacheImages": {
+        "type": "boolean"
       }
     }
   },
