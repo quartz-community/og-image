@@ -19,9 +19,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 import fs from "node:fs/promises";
-import { fetchTtf, getSatoriFonts } from "../src/emitter";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { fetchTtf, getSatoriFonts, loadSystemFont, satoriFontError } from "../src/emitter";
 
 const FAKE_TTF = Buffer.from("fake-ttf-data");
+
+// Tiny real fonts made by test/fixtures/fonts/generate.py (read with the unmocked fs).
+const FIXTURES = fileURLToPath(new URL("./fixtures/fonts", import.meta.url));
+const STATIC_TTF = readFileSync(path.join(FIXTURES, "static.ttf"));
+const VARIABLE_TTF = readFileSync(path.join(FIXTURES, "variable.ttf"));
+const COLLECTION_TTC = readFileSync(path.join(FIXTURES, "collection.ttc"));
 
 const GOOGLE_FONTS_CSS = `
 @font-face {
@@ -210,8 +219,8 @@ describe("getSatoriFonts", () => {
 
     vi.mocked(fs.readFile).mockImplementation(async (filePath: unknown) => {
       const p = String(filePath);
-      if (p.includes("DejaVuSans-Bold")) return FAKE_TTF as never;
-      if (p.includes("DejaVuSans")) return FAKE_TTF as never;
+      if (p.includes("DejaVuSans-Bold")) return STATIC_TTF as never;
+      if (p.includes("DejaVuSans")) return STATIC_TTF as never;
       throw new Error("ENOENT");
     });
 
@@ -238,7 +247,7 @@ describe("getSatoriFonts", () => {
 
     vi.mocked(fs.readFile).mockImplementation(async (filePath: unknown) => {
       const p = String(filePath);
-      if (p.includes("DejaVuSans")) return FAKE_TTF as never;
+      if (p.includes("DejaVuSans")) return STATIC_TTF as never;
       throw new Error("ENOENT");
     });
 
@@ -269,7 +278,7 @@ describe("getSatoriFonts", () => {
 
     vi.mocked(fs.readFile).mockImplementation(async (filePath: unknown) => {
       const p = String(filePath);
-      if (p.includes("DejaVuSans")) return FAKE_TTF as never;
+      if (p.includes("DejaVuSans")) return STATIC_TTF as never;
       throw new Error("ENOENT");
     });
 
@@ -278,5 +287,115 @@ describe("getSatoriFonts", () => {
     const weights = fonts.map((f) => f.weight);
     expect(weights).toContain(400);
     expect(weights).toContain(700);
+  });
+});
+
+describe("satoriFontError", () => {
+  it("accepts a static TrueType font", async () => {
+    expect(await satoriFontError(STATIC_TTF)).toBeUndefined();
+  });
+
+  it("rejects a variable font satori's parser can't read (like macOS SFNS.ttf)", async () => {
+    expect(await satoriFontError(VARIABLE_TTF)).toBeDefined();
+  });
+
+  it("rejects a font collection (like macOS Helvetica.ttc)", async () => {
+    expect(await satoriFontError(COLLECTION_TTC)).toMatch(/ttcf/);
+  });
+
+  it("rejects data that isn't a font", async () => {
+    expect(await satoriFontError(FAKE_TTF)).toBeDefined();
+  });
+});
+
+describe("loadSystemFont", () => {
+  const files: Record<string, Buffer> = {
+    "/fonts/SFNS.ttf": VARIABLE_TTF,
+    "/fonts/Helvetica.ttc": COLLECTION_TTC,
+    // a collection behind a .ttf name: only reading it shows it can't be used
+    "/fonts/Disguised.ttf": COLLECTION_TTC,
+    "/fonts/Broken.ttf": FAKE_TTF,
+    "/fonts/Arial.ttf": STATIC_TTF,
+  };
+
+  beforeEach(() => {
+    vi.mocked(fs.readFile).mockImplementation(async (filePath: unknown) => {
+      const data = files[String(filePath)];
+      if (!data) throw new Error("ENOENT");
+      return data as never;
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("skips fonts satori can't read and picks the first one it can", async () => {
+    const font = await loadSystemFont(false, [
+      "/fonts/Missing.ttf",
+      "/fonts/SFNS.ttf",
+      "/fonts/Helvetica.ttc",
+      "/fonts/Disguised.ttf",
+      "/fonts/Broken.ttf",
+      "/fonts/Arial.ttf",
+    ]);
+
+    expect(font?.name).toBe("Arial");
+    expect(font?.data).toBe(STATIC_TTF);
+    expect(await satoriFontError(font!.data)).toBeUndefined();
+  });
+
+  it("doesn't read font collections at all", async () => {
+    await loadSystemFont(false, ["/fonts/Helvetica.ttc", "/fonts/Arial.ttf"]);
+
+    expect(fs.readFile).not.toHaveBeenCalledWith("/fonts/Helvetica.ttc");
+  });
+
+  it("warns about each candidate it skips", async () => {
+    await loadSystemFont(false, ["/fonts/SFNS.ttf", "/fonts/Arial.ttf"]);
+
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(output).toContain("/fonts/SFNS.ttf");
+  });
+
+  it("returns undefined when no candidate can be read", async () => {
+    const font = await loadSystemFont(false, [
+      "/fonts/SFNS.ttf",
+      "/fonts/Helvetica.ttc",
+      "/fonts/Broken.ttf",
+    ]);
+
+    expect(font).toBeUndefined();
+  });
+
+  it("falls back to a readable macOS font when the first ones can't be read (#22)", async () => {
+    globalThis.fetch = mockFetchNetworkError();
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    vi.mocked(fs.readFile).mockImplementation(async (filePath: unknown) => {
+      const p = String(filePath);
+      if (p.endsWith("SFNS.ttf")) return VARIABLE_TTF as never;
+      if (p.endsWith(".ttc")) return COLLECTION_TTC as never;
+      if (p.includes("Arial")) return STATIC_TTF as never;
+      throw new Error("ENOENT");
+    });
+
+    const fonts = await getSatoriFonts("Header Font", "Body Font");
+
+    expect(fonts.map((f) => f.weight).sort()).toEqual([400, 400, 700]);
+    for (const font of fonts) {
+      expect(font.data).toBe(STATIC_TTF);
+    }
+  });
+
+  it("gives no fonts (so the emitter skips OG images) when no system font can be read", async () => {
+    globalThis.fetch = mockFetchNetworkError();
+    Object.defineProperty(process, "platform", { value: "linux" });
+    vi.mocked(fs.readFile).mockImplementation(async (filePath: unknown) => {
+      if (String(filePath).includes("DejaVuSans")) return VARIABLE_TTF as never;
+      throw new Error("ENOENT");
+    });
+
+    expect(await getSatoriFonts("Header Font", "Body Font")).toEqual([]);
   });
 });
