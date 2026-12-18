@@ -383,21 +383,20 @@ export async function fetchTtf(
 
 /**
  * Well-known system font paths per platform. Each entry is a list of
- * candidate TTF files that are commonly available. The first file found
- * on disk is used.
+ * candidate TTF/OTF files that are commonly available. The first file that
+ * exists and that satori can read is used (see `loadSystemFont`).
+ *
+ * Only static, single-font files belong here: satori's font parser reads
+ * neither font collections (`.ttc`, e.g. Helvetica on macOS) nor many
+ * variable fonts (e.g. macOS's San Francisco, `SFNS.ttf`).
  */
 const SYSTEM_FONT_CANDIDATES: Record<string, string[]> = {
   darwin: [
-    // San Francisco (macOS 10.15+)
-    "/System/Library/Fonts/SFNS.ttf",
-    // Helvetica Neue
-    "/System/Library/Fonts/HelveticaNeue.ttc",
-    // Helvetica
-    "/System/Library/Fonts/Helvetica.ttc",
     // Arial
     "/Library/Fonts/Arial.ttf",
     // Fallback: guaranteed present on every macOS
     "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Supplemental/Verdana.ttf",
   ],
   linux: [
     // DejaVu Sans — ubiquitous on most distros
@@ -421,9 +420,9 @@ const SYSTEM_FONT_CANDIDATES: Record<string, string[]> = {
 
 const SYSTEM_FONT_CANDIDATES_BOLD: Record<string, string[]> = {
   darwin: [
-    "/System/Library/Fonts/SFNS.ttf",
     "/Library/Fonts/Arial Bold.ttf",
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
   ],
   linux: [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -441,24 +440,54 @@ const SYSTEM_FONT_CANDIDATES_BOLD: Record<string, string[]> = {
   ],
 };
 
+/** Font collections hold several fonts in one file; satori reads single fonts only. */
+const FONT_COLLECTION_EXTENSIONS = new Set([".ttc", ".otc"]);
+
+/**
+ * Why satori can't use `data` as a font, or `undefined` when it can. Draws a
+ * one-letter image with it: satori parses every font it is given up front, so
+ * a font it can't read (a font collection, some variable fonts, a damaged
+ * file) fails here instead of failing the build at the first OG image.
+ */
+export async function satoriFontError(data: Buffer): Promise<string | undefined> {
+  try {
+    await satori(<div style={{ display: "flex", fontFamily: "probe" }}>a</div>, {
+      width: 8,
+      height: 8,
+      fonts: [{ name: "probe", data, weight: 400, style: "normal" }],
+    });
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 /**
  * Attempt to load a system font from well-known OS font directories.
- * Returns the font data and the display name of the font found, or
- * undefined if no system font could be located.
+ * Returns the font data and the display name of the first candidate that
+ * exists and that satori can read, or undefined if there is none. Candidates
+ * satori can't read are skipped with a warning.
  */
-async function loadSystemFont(bold: boolean): Promise<{ data: Buffer; name: string } | undefined> {
-  const candidates = bold
+export async function loadSystemFont(
+  bold: boolean,
+  candidates: string[] = bold
     ? (SYSTEM_FONT_CANDIDATES_BOLD[process.platform] ?? [])
-    : (SYSTEM_FONT_CANDIDATES[process.platform] ?? []);
-
+    : (SYSTEM_FONT_CANDIDATES[process.platform] ?? []),
+): Promise<{ data: Buffer; name: string } | undefined> {
   for (const fontPath of candidates) {
+    if (FONT_COLLECTION_EXTENSIONS.has(path.extname(fontPath).toLowerCase())) continue;
+    let data: Buffer;
     try {
-      const data = await fs.readFile(fontPath);
-      const name = path.basename(fontPath, path.extname(fontPath));
-      return { data, name };
+      data = await fs.readFile(fontPath);
     } catch {
-      // file not present, try next candidate
+      continue; // file not present, try next candidate
     }
+    const error = await satoriFontError(data);
+    if (error !== undefined) {
+      console.log(styleText("yellow", `Warning: Skipping system font "${fontPath}": ${error}`));
+      continue;
+    }
+    return { data, name: path.basename(fontPath, path.extname(fontPath)) };
   }
 
   return undefined;
@@ -948,7 +977,7 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
         console.log(
           styleText(
             "yellow",
-            `\nWarning: Skipping OG image generation — no fonts available (Google Fonts unreachable and no system fonts found). ` +
+            `\nWarning: Skipping OG image generation — no fonts available (Google Fonts unreachable and no usable system font found). ` +
               `To suppress this warning, disable the plugin in your config:\n` +
               `  - source: "@quartz-community/og-image"\n` +
               `    enabled: false`,
