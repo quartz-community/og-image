@@ -208,7 +208,28 @@ function formatDate(d: Date, locale: string = "en-US"): string {
   });
 }
 
-export async function getSatoriFonts(headerFont: FontSpecification, bodyFont: FontSpecification) {
+/** Noto family that covers the site locale's script, used as an OG image fallback. */
+export function cjkFallbackFontName(locale: string | undefined): string | undefined {
+  if (!locale) return;
+  const normalized = locale.toLowerCase();
+  if (normalized.startsWith("zh")) {
+    return normalized.includes("tw") || normalized.includes("hk") || normalized.includes("hant")
+      ? "Noto Sans TC"
+      : "Noto Sans SC";
+  }
+  if (normalized.startsWith("ja")) return "Noto Sans JP";
+  if (normalized.startsWith("ko")) return "Noto Sans KR";
+}
+
+export function fontFamilyWithFallback(fontName: string, fallback?: string): string {
+  return fallback ? `${fontName}, ${fallback}` : fontName;
+}
+
+export async function getSatoriFonts(
+  headerFont: FontSpecification,
+  bodyFont: FontSpecification,
+  locale?: string,
+) {
   const headerWeights: FontWeight[] = (
     typeof headerFont === "string"
       ? defaultHeaderWeight
@@ -252,6 +273,20 @@ export async function getSatoriFonts(headerFont: FontSpecification, bodyFont: Fo
     ...headerFonts.filter((font): font is NonNullable<typeof font> => font !== null),
     ...bodyFonts.filter((font): font is NonNullable<typeof font> => font !== null),
   ];
+
+  const fallbackName = cjkFallbackFontName(locale);
+  if (fallbackName && !fonts.some((font) => font.name === fallbackName)) {
+    const [regular, bold] = await Promise.all([
+      fetchTtf(fallbackName, 400),
+      fetchTtf(fallbackName, 700),
+    ]);
+    if (regular) {
+      fonts.push({ name: fallbackName, data: regular, weight: 400, style: "normal" as const });
+    }
+    if (bold) {
+      fonts.push({ name: fallbackName, data: bold, weight: 700, style: "normal" as const });
+    }
+  }
 
   if (fonts.length > 0) {
     return fonts;
@@ -558,8 +593,15 @@ export const defaultImage: SocialImageOptions["imageStructure"] = ({
   );
 
   const tags = fileData.frontmatter?.tags ?? [];
-  const bodyFont = getFontSpecificationName(theme.typography.body);
-  const headerFont = getFontSpecificationName(theme.typography.header);
+  const fallbackFont = cjkFallbackFontName(cfg.locale);
+  const bodyFont = fontFamilyWithFallback(
+    getFontSpecificationName(theme.typography.body),
+    fallbackFont,
+  );
+  const headerFont = fontFamilyWithFallback(
+    getFontSpecificationName(theme.typography.header),
+    fallbackFont,
+  );
 
   return (
     <div
@@ -971,7 +1013,7 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
       const theme = cfg.theme as Theme;
       const headerFont = theme.typography.header;
       const bodyFont = theme.typography.body;
-      const fonts = await getSatoriFonts(headerFont, bodyFont);
+      const fonts = await getSatoriFonts(headerFont, bodyFont, cfg.locale);
 
       if (fonts.length === 0) {
         console.log(
@@ -1022,7 +1064,7 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
       const theme = cfg.theme as Theme;
       const headerFont = theme.typography.header;
       const bodyFont = theme.typography.body;
-      const fonts = await getSatoriFonts(headerFont, bodyFont);
+      const fonts = await getSatoriFonts(headerFont, bodyFont, cfg.locale);
 
       if (fonts.length === 0) {
         return;

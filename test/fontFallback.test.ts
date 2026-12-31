@@ -22,7 +22,14 @@ import fs from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { fetchTtf, getSatoriFonts, loadSystemFont, satoriFontError } from "../src/emitter";
+import {
+  cjkFallbackFontName,
+  fetchTtf,
+  fontFamilyWithFallback,
+  getSatoriFonts,
+  loadSystemFont,
+  satoriFontError,
+} from "../src/emitter";
 
 const FAKE_TTF = Buffer.from("fake-ttf-data");
 
@@ -397,5 +404,37 @@ describe("loadSystemFont", () => {
     });
 
     expect(await getSatoriFonts("Header Font", "Body Font")).toEqual([]);
+  });
+
+  it("loads a Noto CJK fallback for Chinese, Japanese and Korean locales", async () => {
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("fonts.googleapis.com")) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          text: () => Promise.resolve(GOOGLE_FONTS_CSS),
+        };
+      }
+      if (url.includes("fonts.gstatic.com")) {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: () => Promise.resolve(FAKE_TTF.buffer),
+        };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const fonts = await getSatoriFonts("Header Font", "Body Font", "zh-CN");
+    expect(fonts.some((font) => font.name === "Noto Sans SC")).toBe(true);
+
+    expect(cjkFallbackFontName("zh-TW")).toBe("Noto Sans TC");
+    expect(cjkFallbackFontName("ja-JP")).toBe("Noto Sans JP");
+    expect(cjkFallbackFontName("ko-KR")).toBe("Noto Sans KR");
+    expect(cjkFallbackFontName("en-US")).toBeUndefined();
+    expect(fontFamilyWithFallback("Source Sans Pro", "Noto Sans SC")).toBe(
+      "Source Sans Pro, Noto Sans SC",
+    );
   });
 });

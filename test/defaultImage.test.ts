@@ -116,6 +116,20 @@ describe("the default social image", () => {
     expect(textOf(tree)).toContain("1 Minuten");
   });
 
+  it("falls back to a CJK font for Chinese locales", () => {
+    const tree = defaultImage({
+      cfg: { ...cfg, locale: "zh-CN" },
+      userOpts,
+      title: "标题",
+      description: "描述",
+      fonts: [],
+      fileData: {},
+    });
+    expect((h1(tree).props.style as { fontFamily: string }).fontFamily).toBe(
+      "Header Font, Noto Sans SC",
+    );
+  });
+
   it("shows the site's icon when there is one", () => {
     expect(all(image({}), (v) => v.type === "img")).toEqual([]);
     const [img] = all(
